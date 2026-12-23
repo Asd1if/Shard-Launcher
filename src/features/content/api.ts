@@ -3,6 +3,8 @@ import { backend, isTauri } from "@/lib/backend";
 
 export type ContentKind = "mod" | "resourcepack" | "shader" | "datapack";
 export const contentKinds: ContentKind[] = ["mod", "resourcepack", "shader", "datapack"];
+/** Папка внутри игры для каждого вида контента */
+export const contentFolders: Record<ContentKind, string> = { mod: "mods", resourcepack: "resourcepacks", shader: "shaderpacks", datapack: "datapacks" };
 
 export type ContentSource = "modrinth" | "curseforge";
 export const contentSources: ContentSource[] = ["modrinth", "curseforge"];

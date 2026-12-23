@@ -25,6 +25,8 @@ export function errorText(error: unknown) {
   if (text.includes("pack_unknown_format")) return i18n.t("errors.packUnknownFormat");
   if (text.includes("pack_bad_manifest")) return i18n.t("errors.packBadManifest");
   if (text.includes("pack_manual_download")) return i18n.t("errors.packManualDownload");
+  const otherGame = /pack_other_game:(\S+)/.exec(text);
+  if (otherGame) return i18n.t("errors.packOtherGame", { version: otherGame[1] });
   if (text.includes("pack_not_found")) return i18n.t("errors.packNotFound");
   const packManual = /server_pack_manual:(\S*)/.exec(text);
   if (packManual) return i18n.t("errors.serverPackManual", { url: packManual[1] });
@@ -45,6 +47,9 @@ export function errorText(error: unknown) {
     server_invalid: "serverInvalid",
     pack_no_icon: "packNoIcon",
     pack_not_linked: "packNotLinked",
+    pack_files_unknown: "packFilesUnknown",
+    pack_changed: "packChanged",
+    "minimum memory is larger": "minMemoryTooBig",
     data_dir_portable: "dataDirPortable",
     data_dir_game_running: "dataDirGameRunning",
     data_dir_invalid: "dataDirInvalid",

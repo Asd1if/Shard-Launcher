@@ -120,7 +120,7 @@ pub async fn crash_fix_apply(state: State<'_, AppState>, id: String, actions: Ve
                 Err(_) => result.failed.push(mod_id),
             },
             FixAction::Disable { file, name } => {
-                let from = mods_dir.join(&file);
+                let from = mods_dir.join(content::checked_name(&file)?);
                 match std::fs::rename(&from, mods_dir.join(format!("{file}.disabled"))) {
                     Ok(()) => result.done.push(name),
                     Err(_) => result.failed.push(name),

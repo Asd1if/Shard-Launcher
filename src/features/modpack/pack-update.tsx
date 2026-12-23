@@ -1,28 +1,29 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowUpCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/toast";
 import { errorText } from "@/lib/errors";
 import type { Instance } from "@/features/instances/types";
-import { modpackApi, type PackVersion } from "./api";
+import { findUpdate, modpackApi, type PackVersion } from "./api";
 import { openChangeVersion } from "./version-dialog";
 
 // Ответы на сессию: не дёргаем API при каждом открытии страницы сборки
 const cache = new Map<string, PackVersion | null>();
 
-/** Самая новая версия модпака, если она новее установленной. Бета и альфа — только если релизов нет вовсе. */
+/** Новая версия модпака для версии игры этой сборки. */
 async function newer(instance: Instance): Promise<PackVersion | null> {
   const pack = instance.pack!;
-  const list = await modpackApi.versions(pack.source, pack.projectId);
-  const latest = list.find((v) => v.kind === "release") ?? list[0];
-  return latest && latest.id !== pack.versionId ? latest : null;
+  return findUpdate(await modpackApi.versions(pack.source, pack.projectId), instance);
 }
 
 /** Есть ли новая версия модпака; проверка тихо идёт при открытии сборки. */
 export function usePackUpdate(instance: Instance | undefined) {
   const { t } = useTranslation();
-  const key = `${instance?.id}/${instance?.pack?.versionId}`;
+  const key = `${instance?.id}/${instance?.pack?.versionId}/${instance?.mcVersion}/${instance?.loader}`;
+  // Ответ для прошлой сборки не должен попасть на страницу следующей
+  const shown = useRef(key);
+  shown.current = key;
   const [update, setUpdate] = useState<PackVersion | null | undefined>(cache.get(key));
   const [checking, setChecking] = useState(false);
 
@@ -32,17 +33,19 @@ export function usePackUpdate(instance: Instance | undefined) {
     try {
       const found = await newer(instance);
       cache.set(key, found);
+      if (shown.current !== key) return;
       setUpdate(found);
-      if (!found && !quiet) showToast(t("packUpdate.latest"));
+      if (!found && !quiet) showToast(t("packUpdate.latest", { version: instance.mcVersion }));
     } catch (e) {
       if (!quiet) showToast(t("packUpdate.failed", { error: errorText(e) }));
     } finally {
-      setChecking(false);
+      if (shown.current === key) setChecking(false);
     }
   };
 
   useEffect(() => {
     setUpdate(cache.get(key));
+    setChecking(false);
     if (!cache.has(key)) void check(true);
   }, [key]);
 

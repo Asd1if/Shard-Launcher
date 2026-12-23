@@ -130,6 +130,10 @@
     "emptyText": "Find something on Modrinth or drop files into the instance folder — Shard will recognize them.",
     "needsLoaderText": "Mods and shaders only work in an instance with a mod loader.",
     "unknownSource": "not on Modrinth or CurseForge",
+    "menu": {
+      "enable": "Enable",
+      "disable": "Disable"
+    },
     "enable": "Enable \"{{title}}\"",
     "disable": "Disable \"{{title}}\"",
     "remove": "Remove \"{{title}}\"",
@@ -415,6 +419,10 @@
     "fileNotFound": "File not found",
     "serverInvalid": "The server address can't contain spaces",
     "packNoIcon": "This modpack has no icon",
+    "packOtherGame": "This modpack version is for Minecraft {{version}} or another loader",
+    "packFilesUnknown": "Couldn't tell which mods came from the modpack, so nothing was changed. Check your connection and try again",
+    "packChanged": "The modpack version has already changed. Reopen the version list",
+    "minMemoryTooBig": "Minimum memory is larger than maximum",
     "packNotLinked": "The instance isn't linked to a modpack",
     "dataDirPortable": "The data folder can't be changed in the portable version",
     "dataDirGameRunning": "Close the game before moving data",
@@ -485,6 +493,8 @@
     "fullscreen": "Fullscreen",
     "windowHint": "Empty uses the default size.",
     "arguments": "Arguments",
+    "args": "Launch arguments",
+    "argsHint": "All in one line: the launcher tells Java arguments (-Xss2M) from game arguments (--demo). Quote paths with spaces.",
     "jvmArgs": "JVM arguments",
     "jvmArgsHint": "Added after the memory flags. Quote paths with spaces.",
     "gameArgs": "Game arguments",
@@ -745,7 +755,12 @@
     "update": "Update",
     "rollback": "Roll back",
     "manual": "The author disabled third-party downloads",
-    "keepsWorlds": "Worlds, settings and your own mods stay. Files from the previous version are kept in the instance backups.",
+    "suggested": "Version {{version}} is out",
+    "suggestedHint": "Minecraft stays on {{version}}, your mods are left alone",
+    "otherGame": "{{version}} is for Minecraft {{game}} while you have {{current}}, or it uses another loader. Your own mods may not work with it.",
+    "changeAnyway": "Change anyway",
+    "kept": "Your mods win, the modpack's copies are disabled: {{mods}}",
+    "keepsWorlds": "Worlds, settings and your mods stay, and disabled mods stay disabled. Replaced files are kept in the instance backups.",
     "changed": "“{{name}}” → {{version}}",
     "failed": "Couldn't change the version: {{error}}"
   },
@@ -1047,7 +1062,7 @@
   "packUpdate": {
     "check": "Check for updates",
     "checking": "Checking…",
-    "latest": "You have the latest pack version",
+    "latest": "Nothing newer for Minecraft {{version}}",
     "available": "Update: {{name}}",
     "failed": "Couldn't check for updates: {{error}}",
     "rollback": "Roll back update"

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Loader2, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -21,11 +21,28 @@ interface Form {
   loaderVersion: string | null;
 }
 
+/**
+ * Аргументы Java и игры теперь пишутся одной строкой. Старые аргументы игры дописываем в неё,
+ * только если лаунчер потом сам отличит их от аргументов Java: все флаги начинаются с `--`.
+ */
+function joinArgs(settings: InstanceSettings): InstanceSettings {
+  const game = settings.gameArgs.trim();
+  if (!game || !game.startsWith("--") || /(^|\s)(-[^-\d]|--(add-|enable-|illegal-|limit-modules|module-path|class-path|patch-module|upgrade-|finalization|sun-misc))/.test(game)) return settings;
+  return { ...settings, jvmArgs: [settings.jvmArgs.trim(), game].filter(Boolean).join(" "), gameArgs: "" };
+}
+
+/** Сборка обновилась снаружи (иконка, модпак, выход из игры): берём новое, но не трогаем то, что игрок успел изменить. */
+function rebase<T extends object>(base: T, edited: T, next: T): T {
+  const out = { ...next };
+  for (const k of Object.keys(next) as (keyof T)[]) if (edited[k] !== base[k]) out[k] = edited[k];
+  return out;
+}
+
 function formOf(inst: Instance): Form {
   return {
     name: inst.name,
     memoryMb: inst.memoryMb ?? 2048,
-    settings: { ...defaultSettings, ...inst.settings },
+    settings: joinArgs({ ...defaultSettings, ...inst.settings }),
     loaderVersion: inst.loaderVersion ?? null,
   };
 }
@@ -37,7 +54,12 @@ export function InstanceSettingsForm({ instance, disabled }: { instance: Instanc
   const [totalMb, setTotalMb] = useState(8192);
   const [pickingIcon, setPickingIcon] = useState(false);
 
-  useEffect(() => setForm(formOf(instance)), [instance]);
+  const base = useRef(form);
+  useEffect(() => {
+    const [prev, next] = [base.current, formOf(instance)];
+    base.current = next;
+    setForm((f) => ({ ...rebase(prev, f, next), settings: rebase(prev.settings, f.settings, next.settings) }));
+  }, [instance]);
   useEffect(() => void backend.systemInfo().then((s) => setTotalMb(s.totalMemoryMb)), []);
 
   const dirty = useMemo(() => JSON.stringify(form) !== JSON.stringify(formOf(instance)), [form, instance]);
@@ -72,7 +94,7 @@ export function InstanceSettingsForm({ instance, disabled }: { instance: Instanc
             variant="secondary"
             disabled={disabled}
             onClick={() => setPickingIcon(true)}
-            className="h-11 gap-3 pl-1.5"
+            className="h-11 gap-3 self-start pl-1.5"
           >
             <InstanceIcon name={instance.name} loader={instance.loader} icon={instance.icon} className="size-8" />
             {t("icon.change")}
@@ -186,12 +208,15 @@ export function InstanceSettingsForm({ instance, disabled }: { instance: Instanc
       </Section>
 
       <Section title={t("instanceSettings.arguments")}>
-        <Field label={t("instanceSettings.jvmArgs")} htmlFor="inst-jvm" hint={t("instanceSettings.jvmArgsHint")}>
-          <Textarea id="inst-jvm" value={form.settings.jvmArgs} onChange={(v) => set("jvmArgs", v)} placeholder="-XX:+UseG1GC -XX:MaxGCPauseMillis=50" />
+        <Field label={t("instanceSettings.args")} htmlFor="inst-jvm" hint={t("instanceSettings.argsHint")}>
+          <Textarea id="inst-jvm" value={form.settings.jvmArgs} onChange={(v) => set("jvmArgs", v)} placeholder="-XX:+UseG1GC --quickPlaySingleplayer World" />
         </Field>
-        <Field label={t("instanceSettings.gameArgs")} htmlFor="inst-game">
-          <Textarea id="inst-game" value={form.settings.gameArgs} onChange={(v) => set("gameArgs", v)} placeholder="--quickPlaySingleplayer World" />
-        </Field>
+        {/* Старые аргументы, которые нельзя дописать в общую строку, не меняя их смысл */}
+        {(form.settings.gameArgs || formOf(instance).settings.gameArgs) && (
+          <Field label={t("instanceSettings.gameArgs")} htmlFor="inst-game">
+            <Textarea id="inst-game" value={form.settings.gameArgs} onChange={(v) => set("gameArgs", v)} />
+          </Field>
+        )}
         <Field label={t("instanceSettings.env")} htmlFor="inst-env" hint={t("instanceSettings.envHint")}>
           <Textarea id="inst-env" value={form.settings.env} onChange={(v) => set("env", v)} placeholder="KEY=value" rows={3} />
         </Field>
@@ -331,6 +356,8 @@ export function JavaPicker({ value, onChange }: { value: string | null; onChange
   const { t } = useTranslation();
   const [found, setFound] = useState<JavaInfo[] | null>(null);
   const [custom, setCustom] = useState("");
+  /** Выбран «Свой путь», но путь ещё не проверен */
+  const [typing, setTyping] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checked, setChecked] = useState<{ ok: true; info: JavaInfo } | { ok: false; error: string } | null>(null);
 
@@ -341,16 +368,23 @@ export function JavaPicker({ value, onChange }: { value: string | null; onChange
   useEffect(scan, []);
 
   const isFound = value !== null && found?.some((j) => j.path === value);
-  const isCustom = value !== null && found !== null && !isFound;
+  const isCustom = typing || (value !== null && found !== null && !isFound);
+  const pick = (path: string | null) => {
+    setTyping(false);
+    setChecked(null);
+    onChange(path);
+  };
   useEffect(() => {
-    if (isCustom) setCustom(value ?? "");
-  }, [isCustom, value]);
+    if (!typing && isCustom) setCustom(value ?? "");
+  }, [typing, isCustom, value]);
 
   const check = async () => {
     setChecking(true);
     try {
       const info = await backend.javaProbe(custom.trim());
       setChecked({ ok: true, info });
+      setTyping(false);
+      setCustom(info.path);
       onChange(info.path);
     } catch (e) {
       setChecked({ ok: false, error: errorText(e) });
@@ -383,7 +417,7 @@ export function JavaPicker({ value, onChange }: { value: string | null; onChange
 
   return (
     <div role="radiogroup" aria-label={t("instanceSettings.java")} className="flex flex-col gap-1.5">
-      {option(value === null, () => onChange(null), t("instanceSettings.javaAuto"), t("instanceSettings.javaAutoHint"))}
+      {option(value === null && !typing, () => pick(null), t("instanceSettings.javaAuto"), t("instanceSettings.javaAutoHint"))}
       {found === null ? (
         <p className="flex items-center gap-2 px-1 py-1 text-xs text-ink-muted">
           <Loader2 className="size-3.5 animate-spin" /> {t("instanceSettings.javaScanning")}
@@ -391,21 +425,23 @@ export function JavaPicker({ value, onChange }: { value: string | null; onChange
       ) : (
         found.map((j) =>
           option(
-            value === j.path,
-            () => onChange(j.path),
+            value === j.path && !typing,
+            () => pick(j.path),
             `Java ${j.version}${j.managed ? ` ${t("instanceSettings.javaManaged")}` : ""}`,
             `${j.vendor ? `${j.vendor}, ` : ""}${j.path}`,
             j.path,
           ),
         )
       )}
-      {option(isCustom || (value === null && custom !== "" && checked?.ok === false), () => setCustom(custom || " "), t("instanceSettings.javaCustom"))}
-      {(isCustom || custom !== "") && (
+      {option(isCustom, () => setTyping(true), t("instanceSettings.javaCustom"))}
+      {isCustom && (
         <div className="flex flex-col gap-1.5 pl-7">
           <div className="flex gap-2">
             <Input
-              value={custom.trimStart()}
+              autoFocus={typing}
+              value={custom}
               onChange={(e) => {
+                setTyping(true);
                 setCustom(e.target.value);
                 setChecked(null);
               }}

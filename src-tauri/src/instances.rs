@@ -79,9 +79,9 @@ pub struct InstanceSettings {
     pub java_path: Option<String>,
     /// Начальная память (-Xms), МБ
     pub min_memory_mb: Option<u32>,
-    /// Дополнительные аргументы JVM, через пробел; кавычки группируют
+    /// Дополнительные аргументы Java и игры одной строкой, через пробел; кавычки группируют
     pub jvm_args: String,
-    /// Дополнительные аргументы игры
+    /// Аргументы игры отдельно — только у сборок, настроенных в старых версиях Shard
     pub game_args: String,
     pub width: Option<u32>,
     pub height: Option<u32>,

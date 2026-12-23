@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
 use super::{
-    cleanup_on_error, create_instance, extract_overrides, linkable, save_pack_files, mrpack::finish_import, write_zip, ExportArgs,
-    ExportResult, ImportResult, PackFile, PackFormat, PackInfo, PackProgress,
+    cleanup_on_error, create_instance, extract_overrides, hash_overrides, linkable, reuse_existing, update::PackFiles, write_zip,
+    ExportArgs, ExportResult, ImportResult, PackFile, PackFormat, PackInfo, PackProgress, Target,
 };
 use crate::content::{self, curseforge, ManualDownload, Meta, Source};
 use crate::download::{download_all, Download};
@@ -116,30 +116,67 @@ pub(super) async fn pack_files(state: &AppState, id: u64) -> Result<Vec<cursefor
     Ok(all)
 }
 
+fn parse(raw: &[u8]) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(raw).map_err(|e| Error::msg(format!("pack_bad_manifest: {e}")))?;
+    if manifest.manifest_type != "minecraftModpack" {
+        return Err(Error::msg("pack_unknown_format"));
+    }
+    Ok(manifest)
+}
+
+fn info(manifest: &Manifest) -> PackInfo {
+    let primary = manifest.minecraft.mod_loaders.iter().find(|l| l.primary).or(manifest.minecraft.mod_loaders.first());
+    let (loader, loader_version) = primary.and_then(|l| parse_loader(&l.id)).map_or((None, None), |(l, v)| (Some(l), Some(v)));
+    PackInfo { name: manifest.name.clone(), mc_version: manifest.minecraft.version.clone(), loader, loader_version }
+}
+
+pub(super) fn read_info(raw: &[u8]) -> Result<PackInfo> {
+    Ok(info(&parse(raw)?))
+}
+
+/// Файлы, которые ставит эта версия модпака, с хешами.
+pub(super) async fn file_list(state: &AppState, mut archive: zip::ZipArchive<std::fs::File>, raw: &[u8]) -> Result<PackFiles> {
+    let manifest = parse(raw)?;
+    let ids: Vec<u64> = manifest.files.iter().filter(|f| f.required).map(|f| f.file_id).collect();
+    if !ids.is_empty() && !curseforge::enabled() {
+        return Err(Error::msg("curseforge_no_key"));
+    }
+    let mut out = PackFiles::new();
+    let files = curseforge::get_files(&state.http, &ids).await?;
+    let mod_ids: Vec<u64> = files.iter().map(|f| f.mod_id).collect();
+    let classes: HashMap<u64, Option<u32>> =
+        curseforge::get_mods(&state.http, &mod_ids).await?.into_iter().map(|m| (m.id, m.class_id)).collect();
+    for file in files {
+        let kind = curseforge::kind_for_class(classes.get(&file.mod_id).copied().flatten());
+        // Скачивал ли игрок файлы для ручной загрузки, неизвестно — их хеш не записываем
+        let sha1 = file.download_url.as_ref().and_then(|_| file.sha1()).unwrap_or_default().to_lowercase();
+        out.insert(format!("{}/{}", kind.folder(), content::checked_name(&file.file_name)?), sha1);
+    }
+    hash_overrides(&mut archive, &manifest.overrides, &mut out)?;
+    Ok(out)
+}
+
 pub(super) async fn import(
     state: &AppState,
     mut archive: zip::ZipArchive<std::fs::File>,
     raw: &[u8],
     progress: &Channel<PackProgress>,
-    target: Option<Instance>,
-) -> Result<ImportResult> {
-    let manifest: Manifest = serde_json::from_slice(raw).map_err(|e| Error::msg(format!("pack_bad_manifest: {e}")))?;
-    if manifest.manifest_type != "minecraftModpack" {
-        return Err(Error::msg("pack_unknown_format"));
-    }
+    target: Option<&Target>,
+) -> Result<(ImportResult, Vec<String>)> {
+    let manifest = parse(raw)?;
     let files: Vec<&ManifestFile> = manifest.files.iter().filter(|f| f.required).collect();
     // Без ключа ссылки projectID/fileID не во что превратить — лучше сказать сразу, чем собрать пустую сборку
     if !files.is_empty() && !curseforge::enabled() {
         return Err(Error::msg("curseforge_no_key"));
     }
-    let primary = manifest.minecraft.mod_loaders.iter().find(|l| l.primary).or(manifest.minecraft.mod_loaders.first());
-    let (loader, loader_version) = primary.and_then(|l| parse_loader(&l.id)).map_or((None, None), |(l, v)| (Some(l), Some(v)));
-    let info = PackInfo { name: manifest.name.clone(), mc_version: manifest.minecraft.version.clone(), loader, loader_version };
-
+    let info = info(&manifest);
     let fresh = target.is_none();
     let instance = create_instance(state, &info, target).await?;
     let result = async {
-        let game_dir = state.paths.game_dir(&instance.id)?;
+        let game_dir = match target {
+            Some(t) => t.dir.clone(),
+            None => state.paths.game_dir(&instance.id)?,
+        };
         let ids: Vec<u64> = files.iter().map(|f| f.file_id).collect();
         let cf_files = curseforge::get_files(&state.http, &ids).await?;
         let mod_ids: Vec<u64> = cf_files.iter().map(|f| f.mod_id).collect();
@@ -182,6 +219,19 @@ pub(super) async fn import(
                 }
             }
         }
+        if let Some(t) = target {
+            let mut known: Vec<_> = downloads.iter().filter_map(|d| Some((d.path.clone(), d.sha1.clone()?))).collect();
+            known.extend(manual.iter().filter_map(|m: &ManualDownload| Some((game_dir.join(m.kind.folder()).join(&m.file_name), m.sha1.clone()?))));
+            reuse_existing(state, t, known).await?;
+            // Уже скачанное вручную для прошлой версии второй раз не просим
+            manual.retain(|m| {
+                let path = game_dir.join(m.kind.folder()).join(&m.file_name);
+                if path.is_file() {
+                    written.push(format!("{}/{}", m.kind.folder(), m.file_name));
+                }
+                !path.is_file()
+            });
+        }
         download_all(&state.http, downloads, |done, total| {
             let _ = progress.send(PackProgress::Files { done, total });
         })
@@ -199,14 +249,11 @@ pub(super) async fn import(
         written.extend(overrides);
         // Файлы для ручной загрузки тоже принадлежат модпаку
         written.extend(manual.iter().map(|m: &ManualDownload| format!("{}/{}", m.kind.folder(), m.file_name)));
-        save_pack_files(&state.paths, &instance.id, &written)?;
-        Ok(manual)
+        Ok((manual, written))
     }
     .await;
-    let manual = cleanup_on_error(&state.paths, &instance, result, fresh).await?;
-
-    let instance = finish_import(state, instance).await;
-    Ok(ImportResult { instance, format: PackFormat::Curseforge, manual })
+    let (manual, written) = cleanup_on_error(&state.paths, &instance, result, fresh).await?;
+    Ok((ImportResult { instance, format: PackFormat::Curseforge, manual, kept: vec![] }, written))
 }
 
 pub(super) async fn export(

@@ -1,14 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowUpCircle, ChevronLeft, ChevronRight, Download, Link2, Loader2, Package, Plus, RefreshCw, Search, Trash2, Zap } from "lucide-react";
+import { ArrowUpCircle, ChevronLeft, ChevronRight, Download, FolderOpen, Link2, Loader2, Package, Plus, Power, RefreshCw, Search, Trash2, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { isTauri } from "@/lib/backend";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { backend, isTauri } from "@/lib/backend";
 import { EmptyState } from "@/components/page";
 import { ProjectIcon } from "@/components/project-icon";
 import { cn } from "@/lib/utils";
 import type { Instance } from "@/features/instances/types";
-import { contentKinds, type ContentKind, type InstalledContent, type UpdateInfo } from "./api";
+import { contentFolders, contentKinds, type ContentKind, type InstalledContent, type UpdateInfo } from "./api";
 import { ContentBrowser } from "./content-browser";
 import { ProgressBar } from "@/components/ui/progress-bar";
 import { showToast } from "@/components/toast";
@@ -291,57 +292,80 @@ function ContentRow({
   const title = item.meta?.title ?? name.replace(/\.(jar|zip)$/i, "");
 
   return (
-    <li className={cn("flex items-center gap-3 px-4 py-2.5", !item.enabled && "opacity-55")}>
-      <ProjectIcon url={item.meta?.iconUrl} className="size-9" />
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-[13px] text-foreground">{title}</p>
-        <p className="truncate text-xs text-ink-muted">
-          {item.meta ? `${item.meta.versionNumber} · ${name}` : `${name} · ${t("content.unknownSource")}`}
-        </p>
-      </div>
-      {update && (
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={busy || locked}
-          onClick={() => void applyUpdates(instanceId, [update])}
-          title={t("content.updateTo", { version: update.versionNumber })}
-          className="max-w-[200px]"
-        >
-          <ArrowUpCircle /> <span className="truncate">{update.versionNumber}</span>
-        </Button>
-      )}
-      {busy && <Loader2 className="size-4 animate-spin text-ink-muted" />}
-      <button
-        type="button"
-        role="switch"
-        aria-checked={item.enabled}
-        aria-label={t(item.enabled ? "content.disable" : "content.enable", { title })}
-        disabled={busy || locked}
-        onClick={() => void toggleContent(instanceId, item)}
-        className={cn(
-          "relative h-5 w-9 shrink-0 rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-          item.enabled ? "border-foreground bg-foreground" : "border-surface-3 bg-surface-3",
-        )}
-      >
-        <span
-          className={cn(
-            "absolute top-1/2 size-3.5 -translate-y-1/2 rounded-full transition-all",
-            item.enabled ? "left-[18px] bg-background" : "left-[2px] bg-ink-muted",
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <li className={cn("flex items-center gap-3 px-4 py-2.5 data-[state=open]:bg-surface-2", !item.enabled && "opacity-55")}>
+          <ProjectIcon url={item.meta?.iconUrl} className="size-9" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[13px] text-foreground">{title}</p>
+            <p className="truncate text-xs text-ink-muted">
+              {item.meta ? `${item.meta.versionNumber} · ${name}` : `${name} · ${t("content.unknownSource")}`}
+            </p>
+          </div>
+          {update && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || locked}
+              onClick={() => void applyUpdates(instanceId, [update])}
+              title={t("content.updateTo", { version: update.versionNumber })}
+              className="max-w-[200px]"
+            >
+              <ArrowUpCircle /> <span className="truncate">{update.versionNumber}</span>
+            </Button>
           )}
-        />
-      </button>
-      <Button
-        variant="ghost"
-        size="icon"
-        disabled={busy || locked}
-        aria-label={t("content.remove", { title })}
-        title={t("content.remove", { title })}
-        onClick={() => void removeContent(instanceId, item)}
-        className="size-8 hover:text-destructive"
-      >
-        <Trash2 />
-      </Button>
-    </li>
+          {busy && <Loader2 className="size-4 animate-spin text-ink-muted" />}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={item.enabled}
+            aria-label={t(item.enabled ? "content.disable" : "content.enable", { title })}
+            disabled={busy || locked}
+            onClick={() => void toggleContent(instanceId, item)}
+            className={cn(
+              "relative h-5 w-9 shrink-0 rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+              item.enabled ? "border-foreground bg-foreground" : "border-surface-3 bg-surface-3",
+            )}
+          >
+            <span
+              className={cn(
+                "absolute top-1/2 size-3.5 -translate-y-1/2 rounded-full transition-all",
+                item.enabled ? "left-[18px] bg-background" : "left-[2px] bg-ink-muted",
+              )}
+            />
+          </button>
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={busy || locked}
+            aria-label={t("content.remove", { title })}
+            title={t("content.remove", { title })}
+            onClick={() => void removeContent(instanceId, item)}
+            className="size-8 hover:text-destructive"
+          >
+            <Trash2 />
+          </Button>
+        </li>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        {update && (
+          <ContextMenuItem disabled={busy || locked} onSelect={() => void applyUpdates(instanceId, [update])}>
+            <ArrowUpCircle /> {t("content.updateTo", { version: update.versionNumber })}
+          </ContextMenuItem>
+        )}
+        <ContextMenuItem disabled={busy || locked} onSelect={() => void toggleContent(instanceId, item)}>
+          <Power /> {t(item.enabled ? "content.menu.disable" : "content.menu.enable")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          onSelect={() => void backend.openPath(instanceId, `${contentFolders[item.kind]}/${item.file}`, true).catch((e) => showToast(errorText(e)))}
+        >
+          <FolderOpen /> {t("screenshots.reveal")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem variant="destructive" disabled={busy || locked} onSelect={() => void removeContent(instanceId, item)}>
+          <Trash2 /> {t("files.delete")}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

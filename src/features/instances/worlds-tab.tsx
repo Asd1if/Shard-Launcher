@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Archive, ChevronLeft, ChevronRight, FolderOpen, Globe2, History, ImageOff, Loader2, RotateCcw, Trash2, X } from "lucide-react";
+import { Archive, ChevronLeft, ChevronRight, FolderOpen, Globe2, History, ImageIcon, ImageOff, Loader2, RotateCcw, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { EmptyState } from "@/components/page";
 import { showToast } from "@/components/toast";
 import { backend, isTauri, type Backup, type Screenshot, type Settings, type World } from "@/lib/backend";
@@ -118,44 +119,56 @@ export function WorldsTab({ instance }: { instance: Instance }) {
           {worlds.map((w) => {
             const last = backups.find((b) => b.world === w.folder);
             return (
-              <li key={w.folder} className="flex items-center gap-4 px-4 py-3">
-                {w.icon ? (
-                  <img src={fileSrc(w.icon)} alt="" className="size-11 rounded-md [image-rendering:pixelated]" />
-                ) : (
-                  <span className="grid size-11 place-items-center rounded-md bg-surface-2 text-ink-muted">
-                    <Globe2 className="size-5" />
-                  </span>
-                )}
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-foreground">{w.folder}</p>
-                  {busy === w.folder ? (
-                    <ProgressBar progress={progress} className="mt-1.5" />
-                  ) : (
-                    <p className="truncate text-xs text-ink-muted">
-                      {[
-                        w.lastPlayed ? t("worlds.played", { when: timeAgo(w.lastPlayed, i18n.language) }) : null,
-                        formatSize(w.size, i18n.language),
-                        last ? t("worlds.lastBackup", { when: timeAgo(last.createdAt, i18n.language) }) : t("worlds.noBackup"),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                  )}
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title={t("worlds.open")}
-                  aria-label={t("worlds.open")}
-                  onClick={() => open(instance.id, `saves/${w.folder}`)}
-                >
-                  <FolderOpen />
-                </Button>
-                <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => void backup(w.folder)} className="w-[150px]">
-                  {busy === w.folder ? <Loader2 className="animate-spin" /> : <Archive />}
-                  {busy === w.folder ? t("worlds.backingUp") : t("worlds.backup")}
-                </Button>
-              </li>
+              <ContextMenu key={w.folder}>
+                <ContextMenuTrigger asChild>
+                  <li className="flex items-center gap-4 px-4 py-3 data-[state=open]:bg-surface-2">
+                    {w.icon ? (
+                      <img src={fileSrc(w.icon)} alt="" className="size-11 rounded-md [image-rendering:pixelated]" />
+                    ) : (
+                      <span className="grid size-11 place-items-center rounded-md bg-surface-2 text-ink-muted">
+                        <Globe2 className="size-5" />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-foreground">{w.folder}</p>
+                      {busy === w.folder ? (
+                        <ProgressBar progress={progress} className="mt-1.5" />
+                      ) : (
+                        <p className="truncate text-xs text-ink-muted">
+                          {[
+                            w.lastPlayed ? t("worlds.played", { when: timeAgo(w.lastPlayed, i18n.language) }) : null,
+                            formatSize(w.size, i18n.language),
+                            last ? t("worlds.lastBackup", { when: timeAgo(last.createdAt, i18n.language) }) : t("worlds.noBackup"),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      title={t("worlds.open")}
+                      aria-label={t("worlds.open")}
+                      onClick={() => open(instance.id, `saves/${w.folder}`)}
+                    >
+                      <FolderOpen />
+                    </Button>
+                    <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => void backup(w.folder)} className="w-[150px]">
+                      {busy === w.folder ? <Loader2 className="animate-spin" /> : <Archive />}
+                      {busy === w.folder ? t("worlds.backingUp") : t("worlds.backup")}
+                    </Button>
+                  </li>
+                </ContextMenuTrigger>
+                <ContextMenuContent>
+                  <ContextMenuItem onSelect={() => open(instance.id, `saves/${w.folder}`)}>
+                    <FolderOpen /> {t("worlds.open")}
+                  </ContextMenuItem>
+                  <ContextMenuItem disabled={!!busy} onSelect={() => void backup(w.folder)}>
+                    <Archive /> {t("worlds.backup")}
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
         </ul>
@@ -249,23 +262,35 @@ export function ScreenshotsTab({ instance }: { instance: Instance }) {
       ) : (
         <ul className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-2">
           {shots.map((s, i) => (
-            <li key={s.file}>
-              <button
-                type="button"
-                onClick={() => setViewing(i)}
-                className="group relative block aspect-video w-full overflow-hidden rounded-lg border border-surface-3 bg-surface-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <img
-                  src={fileSrc(s.path)}
-                  alt={s.file}
-                  loading="lazy"
-                  className="size-full object-cover transition-transform group-hover:scale-[1.03]"
-                />
-                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-2 pt-4 pb-1.5 text-left text-[11px] text-white/90">
-                  {timeAgo(s.takenAt, i18n.language)}
-                </span>
-              </button>
-            </li>
+            <ContextMenu key={s.file}>
+              <ContextMenuTrigger asChild>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setViewing(i)}
+                    className="group relative block aspect-video w-full overflow-hidden rounded-lg border border-surface-3 bg-surface-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <img
+                      src={fileSrc(s.path)}
+                      alt={s.file}
+                      loading="lazy"
+                      className="size-full object-cover transition-transform group-hover:scale-[1.03]"
+                    />
+                    <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-2 pt-4 pb-1.5 text-left text-[11px] text-white/90">
+                      {timeAgo(s.takenAt, i18n.language)}
+                    </span>
+                  </button>
+                </li>
+              </ContextMenuTrigger>
+              <ContextMenuContent>
+                <ContextMenuItem onSelect={() => open(instance.id, `screenshots/${s.file}`)}>
+                  <ImageIcon /> {t("screenshots.open")}
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => open(instance.id, `screenshots/${s.file}`, true)}>
+                  <FolderOpen /> {t("screenshots.reveal")}
+                </ContextMenuItem>
+              </ContextMenuContent>
+            </ContextMenu>
           ))}
         </ul>
       )}

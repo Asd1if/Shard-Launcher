@@ -5,6 +5,7 @@ import "./index.css";
 import "./i18n";
 import { AppLayout } from "@/app/layout";
 import { HomePage } from "@/routes/home";
+import { isTauri } from "@/lib/backend";
 
 // Сразу грузится только главная; остальные страницы — отдельными файлами
 const pages = {
@@ -28,6 +29,15 @@ function page<K extends keyof typeof pages>(key: K, name: string) {
 const preload = () => Object.values(pages).forEach((load) => void load());
 if ("requestIdleCallback" in window) window.requestIdleCallback(preload, { timeout: 2500 });
 else setTimeout(preload, 1500);
+
+// Стандартное меню браузера («Обновить», «Сохранить как») в лаунчере не к месту. Оставляем его
+// в полях ввода и на выделенном тексте — там оно умеет копировать и вставлять.
+if (isTauri) {
+  document.addEventListener("contextmenu", (e) => {
+    const editable = e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]");
+    if (!editable && !window.getSelection()?.toString()) e.preventDefault();
+  });
+}
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

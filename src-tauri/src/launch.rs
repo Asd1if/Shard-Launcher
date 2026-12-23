@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use crate::download::{download_one, Download};
 use crate::error::{Error, Result};
-use crate::game::args::{split_args, LaunchOptions};
+use crate::game::args::{split_args, split_mixed, LaunchOptions};
 use crate::game::{self, version::VersionJson, LaunchPlan, Player, Stage};
 use crate::state::AppState;
 use crate::accounts::AccountKind;
@@ -117,6 +117,14 @@ pub(crate) fn forget_verified(state: &AppState, id: &str) {
     }
 }
 
+/// Меняет одно поле в свежей копии сборки: пока шла подготовка к запуску, игрок мог сохранить
+/// настройки, и запись копии, прочитанной в начале, их бы стёрла.
+fn update_saved(state: &AppState, id: &str, change: impl FnOnce(&mut Instance)) -> Result<()> {
+    let mut instance = instances::load(&state.paths, id)?;
+    change(&mut instance);
+    instances::save(&state.paths, &instance)
+}
+
 async fn start(app: &AppHandle, state: &AppState, id: &str, join: bool) -> Result<()> {
     let mut instance = instances::load(&state.paths, id)?;
     let global = crate::settings::load(&state.paths);
@@ -166,7 +174,7 @@ async fn start(app: &AppHandle, state: &AppState, id: &str, join: bool) -> Resul
                 let list = loaders::versions(state, loader, &instance.mc_version).await?;
                 let v = loaders::pick_default(&list).ok_or_else(|| Error::msg("loader_unavailable"))?.version.clone();
                 instance.loader_version = Some(v.clone());
-                instances::save(&state.paths, &instance)?;
+                update_saved(state, id, |i| i.loader_version = Some(v.clone()))?;
                 v
             }
         };
@@ -184,14 +192,16 @@ async fn start(app: &AppHandle, state: &AppState, id: &str, join: bool) -> Resul
     let settings = &instance.settings;
     // Общие аргументы JVM первыми: аргументы сборки идут после и побеждают
     let mut extra_jvm = split_args(&global.default_jvm_args);
-    extra_jvm.extend(split_args(&settings.jvm_args));
+    let (jvm, mut extra_game) = split_mixed(&settings.jvm_args);
+    extra_jvm.extend(jvm);
+    extra_game.extend(split_args(&settings.game_args));
     let server = (join && !settings.server.is_empty()).then(|| settings.server.clone());
     let options = LaunchOptions {
         memory_mb: instance.memory_mb,
         min_memory_mb: settings.min_memory_mb,
         extra_jvm,
         server,
-        extra_game: split_args(&settings.game_args),
+        extra_game,
         resolution: settings.width.zip(settings.height),
         fullscreen: settings.fullscreen,
     };
@@ -246,8 +256,7 @@ async fn start(app: &AppHandle, state: &AppState, id: &str, join: bool) -> Resul
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     state.running.lock().await.insert(id.to_owned(), Some(stop_tx));
 
-    instance.last_played = Some(chrono::Utc::now().to_rfc3339());
-    instances::save(&state.paths, &instance)?;
+    update_saved(state, id, |i| i.last_played = Some(chrono::Utc::now().to_rfc3339()))?;
     let _ = app.emit("game-started", Started { instance_id: id.to_owned() });
     let _ = std::fs::write(&marker, &key);
     if !global.discord_disabled {

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, Download, History, Loader2, RotateCw } from "lucide-react";
+import { ArrowUpCircle, ChevronDown, Download, History, Loader2, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,7 +18,7 @@ import { createStore } from "@/lib/store";
 import { timeAgo } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { ProgressBar } from "@/components/ui/progress-bar";
-import { modpackApi, type PackProgress, type PackVersion } from "./api";
+import { findUpdate, fitsInstance, modpackApi, type PackProgress, type PackVersion } from "./api";
 import { openImport } from "./import-dialog";
 
 type Target =
@@ -44,6 +44,9 @@ export function PackVersionDialog() {
   const [betas, setBetas] = useState(false);
   const [progress, setProgress] = useState<PackProgress | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** Версия под другую версию игры или загрузчик: ставим только после подтверждения */
+  const [confirm, setConfirm] = useState<PackVersion | null>(null);
+  const request = useRef(0);
 
   const source = target?.mode === "change" ? target.instance.pack?.source : target?.source;
   const projectId = target?.mode === "change" ? target.instance.pack?.projectId : target?.projectId;
@@ -51,15 +54,29 @@ export function PackVersionDialog() {
 
   const load = () => {
     if (!source || !projectId) return;
+    const id = ++request.current;
     setVersions(null);
     setError(null);
-    modpackApi.versions(source, projectId).then(setVersions, (e) => setError(errorText(e)));
+    modpackApi.versions(source, projectId).then(
+      (list) => {
+        if (id !== request.current) return;
+        // Для сборки сразу показываем только версии под её Minecraft и загрузчик
+        if (target?.mode === "change") {
+          const { mcVersion, loader } = target.instance;
+          if (list.some((v) => v.gameVersions.includes(mcVersion))) setGame(mcVersion);
+          if (loader && list.some((v) => v.loaders.includes(loader))) setLoader(loader);
+        }
+        setVersions(list);
+      },
+      (e) => id === request.current && setError(errorText(e)),
+    );
   };
 
   useEffect(() => {
     setGame(ALL);
     setLoader(ALL);
     setBetas(false);
+    setConfirm(null);
     if (target) load();
   }, [target]);
 
@@ -81,7 +98,9 @@ export function PackVersionDialog() {
   const list = onlyBetas && !betas ? (versions ?? []).filter((v) => (game === ALL || v.gameVersions.includes(game)) && (loader === ALL || v.loaders.includes(loader))) : shown;
   const currentIndex = (versions ?? []).findIndex((v) => v.id === current);
 
-  const choose = async (v: PackVersion) => {
+  const suggested = target?.mode === "change" && versions ? findUpdate(versions, target.instance) : null;
+
+  const choose = async (v: PackVersion, allowGameChange = false) => {
     if (!target) return;
     if (target.mode === "install") {
       store.set(null);
@@ -92,16 +111,24 @@ export function PackVersionDialog() {
       );
       return;
     }
+    if (!allowGameChange && !fitsInstance(v, target.instance)) {
+      setConfirm(v);
+      return;
+    }
+    setConfirm(null);
     setBusy(v.id);
     setProgress(null);
     try {
-      const result = await modpackApi.changeVersion(target.instance.id, v.id, setProgress);
+      const result = await modpackApi.changeVersion(target.instance.id, v.id, allowGameChange, setProgress);
       await Promise.all([refreshInstances(), refreshContent(target.instance.id)]);
-      showToast(t("packVersion.changed", { name: target.instance.name, version: v.name }));
+      const changed = t("packVersion.changed", { name: target.instance.name, version: v.name });
+      showToast(result.kept.length ? `${changed}. ${t("packVersion.kept", { mods: result.kept.join(", ") })}` : changed);
       if (result.manual.length) openManual(target.instance.id, result.manual);
       store.set(null);
     } catch (e) {
-      showToast(t("packVersion.failed", { error: errorText(e) }));
+      // На странице версии указана наша версия игры, а в самом архиве — другая
+      if (!allowGameChange && String(e).includes("pack_other_game")) setConfirm(v);
+      else showToast(t("packVersion.failed", { error: errorText(e) }));
     } finally {
       setBusy(null);
       setProgress(null);
@@ -125,6 +152,38 @@ export function PackVersionDialog() {
               : t("packVersion.installText")}
           </DialogDescription>
         </DialogHeader>
+
+        {target?.mode === "change" && confirm ? (
+          <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-[#e0951a]/30 bg-[#e0951a]/8 px-4 py-3 text-[13px]">
+            <p className="min-w-0 flex-1 basis-64 text-[#e0951a]">
+              {t("packVersion.otherGame", {
+                version: confirm.name,
+                game: confirm.gameVersions.slice(0, 3).join(", ") || "?",
+                current: target.instance.mcVersion,
+              })}
+            </p>
+            <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
+              {t("create.cancel")}
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => void choose(confirm, true)}>
+              {t("packVersion.changeAnyway")}
+            </Button>
+          </div>
+        ) : target?.mode === "change" && suggested ? (
+          <div className="flex items-center gap-3 rounded-lg border border-brand/40 bg-brand/8 px-4 py-3">
+            <ArrowUpCircle className="size-5 shrink-0 text-brand" />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[13px] text-foreground">{t("packVersion.suggested", { version: suggested.name })}</p>
+              <p className="text-xs text-ink-muted">{t("packVersion.suggestedHint", { version: target.instance.mcVersion })}</p>
+            </div>
+            <Button size="sm" disabled={!!busy} onClick={() => void choose(suggested)}>
+              {busy === suggested.id ? <Loader2 className="animate-spin" /> : <Download />} {t("packVersion.update")}
+            </Button>
+          </div>
+        ) : (
+          target?.mode === "change" &&
+          versions && <p className="text-[13px] text-ink-muted">{t("packUpdate.latest", { version: target.instance.mcVersion })}</p>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <span className="relative">

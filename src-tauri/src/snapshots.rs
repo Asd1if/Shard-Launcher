@@ -12,6 +12,7 @@ use tauri::State;
 
 use crate::error::{Error, Result};
 use crate::instances::{self, Instance};
+use crate::modpack::PACK_FILES;
 use crate::paths::Paths;
 use crate::state::AppState;
 
@@ -125,6 +126,12 @@ pub fn make(paths: &Paths, id: &str, reason: &str, report: &mut Report) -> Resul
     let mut zip = zip::ZipWriter::new_append(std::fs::OpenOptions::new().read(true).write(true).open(&target)?)?;
     zip.start_file("instance.json", zip::write::SimpleFileOptions::default())?;
     std::io::Write::write_all(&mut zip, &instance)?;
+    // Список файлов модпака должен откатываться вместе с ними, иначе следующее обновление
+    // примет моды модпака за моды игрока
+    if let Ok(files) = std::fs::read(paths.instance_dir(id)?.join(PACK_FILES)) {
+        zip.start_file(PACK_FILES, zip::write::SimpleFileOptions::default())?;
+        std::io::Write::write_all(&mut zip, &files)?;
+    }
     zip.finish()?;
 
     if reason != "manual" {
@@ -205,11 +212,20 @@ pub async fn snapshot_restore(state: State<'_, AppState>, id: String, file: Stri
         }
         let mut instance = instances::load(&paths, &id)?;
         if let Some(old) = std::fs::read(staging.join("instance.json")).ok().and_then(|b| serde_json::from_slice::<Instance>(&b).ok()) {
+            let version = |i: &Instance| i.pack.as_ref().and_then(|p| p.version_id.clone());
+            let same_version = version(&instance) == version(&old);
             instance.mc_version = old.mc_version;
             instance.version_type = old.version_type;
             instance.loader = old.loader;
             instance.loader_version = old.loader_version;
             instance.pack = old.pack;
+            let (saved, current) = (staging.join(PACK_FILES), paths.instance_dir(&id)?.join(PACK_FILES));
+            if saved.is_file() {
+                std::fs::copy(saved, current)?;
+            } else if !same_version {
+                // Снимок старого Shard без списка: при обновлении он восстановится из архива модпака
+                let _ = std::fs::remove_file(current);
+            }
         }
         let _ = std::fs::remove_dir_all(&staging);
         crate::content::refresh_mod_count(&paths, &mut instance)?;

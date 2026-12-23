@@ -70,6 +70,8 @@ export function LoaderVersionSelect({
           {allowAuto && (
             <option value="">{t("loaderVersion.auto", { version: recommended.version })}</option>
           )}
+          {/* Стоит версия, которой уже нет в списке, — показываем её, а не первую попавшуюся */}
+          {value && !list.some((v) => v.version === value) && <option value={value}>{value}</option>}
           {shown.map((v) => (
             <option key={v.version} value={v.version}>
               {v.version}

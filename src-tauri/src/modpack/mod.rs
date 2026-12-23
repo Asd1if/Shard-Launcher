@@ -6,6 +6,7 @@
 mod curseforge;
 mod mrpack;
 pub mod server_pack;
+mod update;
 
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -47,6 +48,17 @@ pub struct ImportResult {
     pub format: PackFormat,
     /// Файлы CurseForge, которые нужно скачать вручную
     pub manual: Vec<ManualDownload>,
+    /// Моды игрока, из-за которых тот же мод из модпака поставлен выключенным
+    pub kept: Vec<String>,
+}
+
+/// Список файлов, которые поставил модпак: при смене версии убираются только они, а не моды игрока.
+pub(crate) const PACK_FILES: &str = "pack-files.json";
+
+/// Обновляемая сборка: новая версия собирается в `dir`, а не сразу в папке игры.
+struct Target {
+    instance: Instance,
+    dir: PathBuf,
 }
 
 /// Что получилось прочитать из манифеста — общее для обоих форматов.
@@ -106,14 +118,47 @@ fn extract_overrides(archive: &mut zip::ZipArchive<std::fs::File>, prefix: &str,
     Ok(written)
 }
 
-/// Файлы, которые поставил модпак, — при смене версии убираются только они, а не моды игрока.
-fn pack_files_path(paths: &Paths, id: &str) -> Result<PathBuf> {
-    Ok(paths.instance_dir(id)?.join("pack-files.json"))
+/// SHA1 всех файлов архива под `prefix/` — без распаковки.
+fn hash_overrides(archive: &mut zip::ZipArchive<std::fs::File>, prefix: &str, out: &mut update::PackFiles) -> Result<()> {
+    use sha1::Digest;
+    let prefix = format!("{}/", prefix.trim_end_matches('/'));
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().replace('\\', "/");
+        let Some(relative) = name.strip_prefix(&prefix).filter(|r| !r.is_empty()) else { continue };
+        if entry.is_dir() {
+            continue;
+        }
+        let mut hasher = sha1::Sha1::new();
+        std::io::copy(&mut entry, &mut hasher)?;
+        out.insert(relative.to_owned(), hex::encode(hasher.finalize()));
+    }
+    Ok(())
 }
 
-pub(super) fn save_pack_files(paths: &Paths, id: &str, files: &[String]) -> Result<()> {
-    std::fs::write(pack_files_path(paths, id)?, serde_json::to_vec(files)?)?;
-    Ok(())
+/// При обновлении те же самые файлы берём из папки игры, а не качаем заново.
+async fn reuse_existing(state: &AppState, target: &Target, files: Vec<(PathBuf, String)>) -> Result<()> {
+    let game_dir = state.paths.game_dir(&target.instance.id)?;
+    let staging = target.dir.clone();
+    tokio::task::spawn_blocking(move || {
+        for (path, sha1) in files {
+            let Ok(rel) = path.strip_prefix(&staging) else { continue };
+            let mut off = game_dir.join(rel).into_os_string();
+            off.push(".disabled");
+            for from in [game_dir.join(rel), PathBuf::from(off)] {
+                if content::sha1_file(&from).is_ok_and(|h| h.eq_ignore_ascii_case(&sha1)) {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(&from, &path)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))?
 }
 
 fn read_entry(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Option<Vec<u8>>> {
@@ -128,19 +173,20 @@ fn read_entry(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Resul
     }
 }
 
-/// Создаёт пустую сборку под манифест, а при смене версии модпака — обновляет существующую.
+/// Создаёт пустую сборку под манифест, а при смене версии модпака — готовит новое описание
+/// существующей, не записывая его: старая версия ещё стоит.
 /// Тип версии берём из списка Mojang, если он доступен.
-async fn create_instance(state: &AppState, info: &PackInfo, target: Option<Instance>) -> Result<Instance> {
+async fn create_instance(state: &AppState, info: &PackInfo, target: Option<&Target>) -> Result<Instance> {
     let version_type = match crate::versions::manifest(state, false).await {
         Ok(m) => m.versions.into_iter().find(|v| v.id == info.mc_version).map_or(VersionType::Release, |v| v.kind),
         Err(_) => VersionType::Release,
     };
-    if let Some(mut instance) = target {
+    if let Some(target) = target {
+        let mut instance = target.instance.clone();
         instance.mc_version = info.mc_version.clone();
         instance.version_type = version_type;
         instance.loader = info.loader;
         instance.loader_version = info.loader.and(info.loader_version.clone());
-        instances::save(&state.paths, &instance)?;
         return Ok(instance);
     }
     let instance = Instance {
@@ -314,7 +360,7 @@ async fn identify_pack(state: &AppState, path: &Path) -> Option<PackOrigin> {
 
 async fn run_import(state: &AppState, args: ImportArgs, progress: &Channel<PackProgress>) -> Result<ImportResult> {
     let (path, temporary, origin) = resolve(state, &args, progress).await?;
-    let mut result = import(state, &path, progress, None).await;
+    let mut result = import_new(state, &path, progress).await;
     if let Ok(imported) = &mut result {
         let origin = match origin {
             Some(o) => Some(o),
@@ -422,18 +468,64 @@ async fn fetch_icon(state: &AppState, url: &str) -> Option<String> {
     instances::check_icon(&icon).ok().map(|_| icon)
 }
 
+fn open_pack(path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
+    zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|_| Error::msg("pack_unknown_format"))
+}
+
+/// Собирает модпак в новую сборку или в папку обновления. Второе значение — поставленные файлы.
 async fn import(
     state: &AppState,
     path: &Path,
     progress: &Channel<PackProgress>,
-    target: Option<Instance>,
-) -> Result<ImportResult> {
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|_| Error::msg("pack_unknown_format"))?;
+    target: Option<&Target>,
+) -> Result<(ImportResult, Vec<String>)> {
+    let mut archive = open_pack(path)?;
     if let Some(index) = read_entry(&mut archive, "modrinth.index.json")? {
         return mrpack::import(state, archive, &index, progress, target).await;
     }
     if let Some(manifest) = read_entry(&mut archive, "manifest.json")? {
         return curseforge::import(state, archive, &manifest, progress, target).await;
+    }
+    Err(Error::msg("pack_unknown_format"))
+}
+
+async fn import_new(state: &AppState, path: &Path, progress: &Channel<PackProgress>) -> Result<ImportResult> {
+    let (mut result, files) = import(state, path, progress, None).await?;
+    let id = result.instance.id.clone();
+    let paths = state.paths.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let list = update::hash_files(&paths.game_dir(&id)?, &files);
+        update::save_list(&paths, &id, &list)
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))?;
+    cleanup_on_error(&state.paths, &result.instance, saved, true).await?;
+    // Опознаём контент (названия и иконки во вкладке «Контент») и пересчитываем моды
+    let _ = content::list(state, &result.instance.id).await;
+    let _ = content::refresh_mod_count(&state.paths, &mut result.instance);
+    Ok(result)
+}
+
+/// Версия игры и загрузчик модпака — до установки.
+fn read_info(path: &Path) -> Result<PackInfo> {
+    let mut archive = open_pack(path)?;
+    if let Some(index) = read_entry(&mut archive, "modrinth.index.json")? {
+        return mrpack::read_info(&index);
+    }
+    if let Some(manifest) = read_entry(&mut archive, "manifest.json")? {
+        return curseforge::read_info(&manifest);
+    }
+    Err(Error::msg("pack_unknown_format"))
+}
+
+/// Какие файлы ставит архив модпака, с хешами.
+async fn read_files(state: &AppState, path: &Path) -> Result<update::PackFiles> {
+    let mut archive = open_pack(path)?;
+    if let Some(index) = read_entry(&mut archive, "modrinth.index.json")? {
+        return mrpack::file_list(archive, &index);
+    }
+    if let Some(manifest) = read_entry(&mut archive, "manifest.json")? {
+        return curseforge::file_list(state, archive, &manifest).await;
     }
     Err(Error::msg("pack_unknown_format"))
 }
@@ -495,7 +587,7 @@ pub async fn modpack_search(state: State<'_, AppState>, args: PackSearchArgs) ->
 }
 
 /// Если что-то пошло не так посреди импорта, не оставляем полусобранную сборку.
-/// Существующую сборку при смене версии не трогаем — её файлы вернёт `modpack_change_version`.
+/// Существующую сборку при смене версии импорт не меняет — убирать там нечего.
 async fn cleanup_on_error<T>(paths: &Paths, instance: &Instance, result: Result<T>, fresh: bool) -> Result<T> {
     if result.is_err() && fresh {
         if let Ok(dir) = paths.instance_dir(&instance.id) {
@@ -507,96 +599,170 @@ async fn cleanup_on_error<T>(paths: &Paths, instance: &Instance, result: Result<
 
 // ---------- смена версии модпака ----------
 
-/// Переносит файлы прошлой версии модпака в `backups/pack-<дата>`, сохраняя пути.
-/// Если список файлов не записан (сборка из старой версии Shard), убираем всю папку mods:
-/// иначе старые и новые версии модов окажутся рядом и игра не запустится.
-fn stash_pack_files(paths: &Paths, id: &str) -> Result<(PathBuf, Vec<String>)> {
-    let game_dir = paths.game_dir(id)?;
-    let files: Vec<String> = match std::fs::read(pack_files_path(paths, id)?) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => std::fs::read_dir(game_dir.join("mods"))
-            .map(|d| d.flatten().filter(|e| e.path().is_file()).map(|e| format!("mods/{}", e.file_name().to_string_lossy())).collect())
-            .unwrap_or_default(),
-    };
-    let stash = paths.instance_dir(id)?.join("backups").join(format!("pack-{}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")));
-    let mut moved = vec![];
-    for rel in files {
-        let Ok(from) = safe_join(&game_dir, &rel) else { continue };
-        // Выключенный игроком мод тоже убираем
-        let from = if from.exists() { from } else { PathBuf::from(format!("{}.disabled", from.display())) };
-        if !from.is_file() {
-            continue;
+fn origin_args(origin: &PackOrigin, version_id: String) -> Result<ImportArgs> {
+    let version_id = Some(version_id);
+    Ok(match origin.source {
+        Source::Modrinth => {
+            ImportArgs { url: Some(format!("https://modrinth.com/modpack/{}", origin.project_id)), version_id, ..Default::default() }
         }
-        let rel = from.strip_prefix(&game_dir).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or(rel);
-        let to = safe_join(&stash, &rel)?;
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&from, &to)?;
-        moved.push(rel);
-    }
-    Ok((stash, moved))
+        Source::Curseforge => ImportArgs {
+            curseforge_id: Some(origin.project_id.parse().map_err(|_| Error::msg("pack_not_found"))?),
+            version_id,
+            ..Default::default()
+        },
+    })
 }
 
-/// Возвращает файлы прошлой версии на место, если новая не встала.
-fn restore_pack_files(paths: &Paths, id: &str, stash: &Path, moved: &[String]) {
-    let Ok(game_dir) = paths.game_dir(id) else { return };
-    for rel in moved {
-        if let (Ok(from), Ok(to)) = (safe_join(stash, rel), safe_join(&game_dir, rel)) {
-            let _ = std::fs::rename(from, to);
-        }
+/// Что поставила текущая версия модпака. Старый Shard не записывал хеши (а ещё раньше — и сам
+/// список), поэтому тогда берём их из архива этой версии: гадать, где чей мод, нельзя.
+async fn installed_files(
+    state: &AppState,
+    instance: &Instance,
+    origin: &PackOrigin,
+    progress: &Channel<PackProgress>,
+) -> Result<update::PackFiles> {
+    let saved = update::load_list(&state.paths, &instance.id);
+    if saved.as_ref().is_some_and(|s| s.values().any(|sha1| !sha1.is_empty())) {
+        return Ok(saved.unwrap_or_default());
     }
-    let _ = std::fs::remove_dir_all(stash);
+    let recovered = async {
+        let version = origin.version_id.clone().ok_or_else(|| Error::msg("pack_not_found"))?;
+        let (path, _, _) = resolve(state, &origin_args(origin, version)?, progress).await?;
+        let files = read_files(state, &path).await;
+        let _ = std::fs::remove_file(&path);
+        files
+    }
+    .await;
+    match (recovered, saved) {
+        (Ok(mut files), saved) => {
+            for (path, sha1) in saved.unwrap_or_default() {
+                files.entry(path).or_insert(sha1);
+            }
+            Ok(files)
+        }
+        (Err(_), Some(saved)) => Ok(saved),
+        (Err(_), None) => Err(Error::msg("pack_files_unknown")),
+    }
 }
 
 /// Ставит другую версию модпака в ту же сборку: обновление или откат. Миры, настройки
 /// и свои моды игрока остаются; файлы прошлой версии уходят в резервную копию сборки.
+/// Другую версию игры или загрузчик ставит только с `allow_game_change`: моды игрока под них не подойдут.
 #[tauri::command]
 pub async fn modpack_change_version(
     state: State<'_, AppState>,
     id: String,
     version_id: String,
+    allow_game_change: Option<bool>,
     progress: Channel<PackProgress>,
 ) -> Result<ImportResult> {
-    if state.running.lock().await.contains_key(&id) {
-        return Err(Error::msg("stop the game before changing the modpack version"));
-    }
-    let instance = instances::load(&state.paths, &id)?;
-    let origin = instance.pack.clone().ok_or_else(|| Error::msg("pack_not_linked"))?;
-    let args = match origin.source {
-        Source::Modrinth => ImportArgs {
-            url: Some(format!("https://modrinth.com/modpack/{}", origin.project_id)),
-            version_id: Some(version_id),
-            ..Default::default()
-        },
-        Source::Curseforge => ImportArgs {
-            curseforge_id: Some(origin.project_id.parse().map_err(|_| Error::msg("pack_not_found"))?),
-            version_id: Some(version_id),
-            ..Default::default()
-        },
-    };
-    let (path, _, new_origin) = resolve(&state, &args, &progress).await?;
-    crate::snapshots::auto(&state.paths, &id, "pack");
+    run_change(&state, &id, version_id, allow_game_change.unwrap_or(false), &progress).await
+}
 
-    let (stash, moved) = stash_pack_files(&state.paths, &id)?;
-    let result = import(&state, &path, &progress, Some(instance.clone())).await;
-    let _ = std::fs::remove_file(&path);
-    match result {
-        Ok(mut imported) => {
-            if let Some(o) = new_origin {
-                imported.instance.pack = Some(PackOrigin { icon_url: o.icon_url.or(origin.icon_url), ..o });
-            }
-            imported.instance.name = instance.name;
-            imported.instance.icon = instance.icon;
-            instances::save(&state.paths, &imported.instance)?;
-            Ok(imported)
-        }
-        Err(e) => {
-            restore_pack_files(&state.paths, &id, &stash, &moved);
-            let _ = instances::save(&state.paths, &instance);
-            Err(e)
-        }
+async fn run_change(
+    state: &AppState,
+    id: &str,
+    version_id: String,
+    allow_game_change: bool,
+    progress: &Channel<PackProgress>,
+) -> Result<ImportResult> {
+    if state.running.lock().await.contains_key(id) {
+        return Err(Error::msg("instance_running"));
     }
+    let instance = instances::load(&state.paths, id)?;
+    let origin = instance.pack.clone().ok_or_else(|| Error::msg("pack_not_linked"))?;
+    let (path, _, new_origin) = resolve(state, &origin_args(&origin, version_id)?, progress).await?;
+    let staging = state.paths.instance_dir(id)?.join(format!(".pack-update-{}", uuid::Uuid::new_v4()));
+    let target = Target { instance, dir: staging };
+    let result = change_version(state, &path, &target, &origin, new_origin, allow_game_change, progress).await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&target.dir);
+    result
+}
+
+async fn change_version(
+    state: &AppState,
+    path: &Path,
+    target: &Target,
+    origin: &PackOrigin,
+    new_origin: Option<PackOrigin>,
+    allow_game_change: bool,
+    progress: &Channel<PackProgress>,
+) -> Result<ImportResult> {
+    let id = &target.instance.id;
+    let new_origin = new_origin.filter(|o| o.project_id == origin.project_id).ok_or_else(|| Error::msg("pack_not_found"))?;
+    let info = read_info(path)?;
+    if !allow_game_change && (info.mc_version != target.instance.mc_version || info.loader != target.instance.loader) {
+        return Err(Error::msg(format!("pack_other_game:{}", info.mc_version)));
+    }
+    let old = installed_files(state, &target.instance, origin, progress).await?;
+    std::fs::create_dir_all(&target.dir)?;
+    let (mut result, files) = import(state, path, progress, Some(target)).await?;
+
+    let staging = target.dir.clone();
+    let new = tokio::task::spawn_blocking(move || update::hash_files(&staging, &files)).await.map_err(|e| Error::msg(e.to_string()))?;
+    // По проектам узнаём моды, которые игрок удалил; без сети сработает сравнение по id из jar
+    let mut index = content::load_index(&state.paths, id)?;
+    let unknown: Vec<String> = new.values().filter(|h| !h.is_empty() && !index.known.contains_key(*h)).cloned().collect();
+    if let Ok(found) = content::identify(&state.http, &unknown).await {
+        index.known.extend(found.into_iter().map(|(sha1, meta)| (sha1, Some(meta))));
+    }
+
+    // Пока переносим файлы, сборку нельзя запустить или обновить ещё раз
+    {
+        let mut running = state.running.lock().await;
+        if running.contains_key(id) {
+            return Err(Error::msg("instance_running"));
+        }
+        running.insert(id.clone(), None);
+    }
+    let pack = PackOrigin { icon_url: new_origin.icon_url.clone().or(origin.icon_url.clone()), ..new_origin };
+    let (paths, staging, prepared, old_version) = (state.paths.clone(), target.dir.clone(), result.instance.clone(), origin.version_id.clone());
+    let applied = tokio::task::spawn_blocking(move || apply_update(&paths, &staging, prepared, pack, old_version, &old, new, &index))
+        .await
+        .map_err(|e| Error::msg(e.to_string()));
+    state.running.lock().await.remove(id);
+    (result.instance, result.kept) = applied??;
+    let _ = content::list(state, id).await;
+    Ok(result)
+}
+
+/// Переносит собранную версию в игру и записывает новое состояние сборки — всё или ничего.
+#[allow(clippy::too_many_arguments)]
+fn apply_update(
+    paths: &Paths,
+    staging: &Path,
+    prepared: Instance,
+    pack: PackOrigin,
+    old_version: Option<String>,
+    old: &update::PackFiles,
+    mut new: update::PackFiles,
+    index: &content::Index,
+) -> Result<(Instance, Vec<String>)> {
+    let id = &prepared.id;
+    // За время загрузки игрок мог поменять имя, память и другие настройки — берём свежие
+    let mut instance = instances::load(paths, id)?;
+    if instance.pack.as_ref().and_then(|p| p.version_id.clone()) != old_version {
+        return Err(Error::msg("pack_changed"));
+    }
+    crate::snapshots::auto(paths, id, "pack");
+    let stash = paths.instance_dir(id)?.join("backups").join(format!("pack-{}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")));
+    let mut merged = update::merge(&paths.game_dir(id)?, staging, &stash, old, &new, index)?;
+    for rel in std::mem::take(&mut merged.foreign) {
+        new.remove(&rel);
+    }
+    instance.mc_version = prepared.mc_version;
+    instance.version_type = prepared.version_type;
+    instance.loader = prepared.loader;
+    instance.loader_version = prepared.loader_version;
+    instance.pack = Some(pack);
+    let saved = update::save_list(paths, id, &new).and_then(|()| content::refresh_mod_count(paths, &mut instance));
+    if let Err(e) = saved {
+        merged.undo();
+        let _ = update::save_list(paths, id, old);
+        return Err(e);
+    }
+    Ok((instance, merged.kept))
 }
 
 // ---------- экспорт ----------
@@ -861,6 +1027,62 @@ mod tests {
             assert_eq!(cf_again.instance.mod_count, instance.mod_count);
             assert_eq!(cf_again.instance.loader_version, instance.loader_version);
         }
+    }
+
+    /// Ходит в Modrinth: cargo test pack_update_keeps_player_files -- --ignored --nocapture
+    /// Обновление настоящего модпака поверх сборки с модами и правками игрока.
+    #[tokio::test]
+    #[ignore]
+    async fn pack_update_keeps_player_files() {
+        // Fabulously Optimized 14.1.2 и 14.2.0 для Minecraft 26.2, 15.0.0 — уже для 26.3
+        const OLD: &str = "OuZrT7BT";
+        const NEW: &str = "o14ppx2f";
+        const OTHER_GAME: &str = "TB8JallB";
+        let root = std::env::temp_dir().join("shard-pack-update-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let state = AppState::new(root.clone());
+        let progress: Channel<PackProgress> = Channel::new(|_| Ok(()));
+
+        let url = Some("https://modrinth.com/modpack/fabulously-optimized".into());
+        let args = ImportArgs { url, version_id: Some(OLD.into()), ..Default::default() };
+        let instance = run_import(&state, args, &progress).await.unwrap().instance;
+        let (id, dir) = (instance.id.clone(), state.paths.instance_dir(&instance.id).unwrap());
+        let game = state.paths.game_dir(&id).unwrap();
+        let mods = |game: &Path| {
+            let mut names: Vec<String> =
+                std::fs::read_dir(game.join("mods")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let before = mods(&game);
+
+        std::fs::write(game.join("mods/my-own-mod.jar"), b"mine").unwrap();
+        std::fs::write(game.join("options.txt"), b"fov:1.0").unwrap();
+        std::fs::create_dir_all(game.join("saves/World")).unwrap();
+        std::fs::write(game.join("saves/World/level.dat"), b"world").unwrap();
+        let off = before.iter().find(|m| m.starts_with("sodium-fabric")).expect("sodium in the pack").clone();
+        std::fs::rename(game.join("mods").join(&off), game.join("mods").join(format!("{off}.disabled"))).unwrap();
+        // Как у сборки из старого Shard: списка файлов модпака нет
+        std::fs::remove_file(dir.join(PACK_FILES)).unwrap();
+        let edited = mods(&game);
+
+        let err = run_change(&state, &id, OTHER_GAME.into(), false, &progress).await.unwrap_err().to_string();
+        assert!(err.contains("pack_other_game"), "{err}");
+        assert_eq!(mods(&game), edited);
+
+        let result = run_change(&state, &id, NEW.into(), false, &progress).await.unwrap();
+        let after = mods(&game);
+        println!("before: {before:#?}\nafter: {after:#?}\nkept: {:?}", result.kept);
+        assert_eq!(result.instance.mc_version, instance.mc_version);
+        assert_eq!(result.instance.pack.unwrap().version_id.as_deref(), Some(NEW));
+        assert_eq!(std::fs::read(game.join("mods/my-own-mod.jar")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(game.join("options.txt")).unwrap(), b"fov:1.0");
+        assert_eq!(std::fs::read(game.join("saves/World/level.dat")).unwrap(), b"world");
+        let sodium: Vec<_> = after.iter().filter(|m| m.starts_with("sodium-fabric")).collect();
+        assert!(sodium.len() == 1 && sodium[0].ends_with(".disabled"), "{sodium:?}");
+        assert_ne!(after, edited);
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".pack-update")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -390,7 +390,7 @@ export function InstancePage() {
       </div>
 
       {tab === "content" ? (
-        <InstanceContent instance={inst} locked={!idle} />
+        <InstanceContent key={inst.id} instance={inst} locked={!idle} />
       ) : tab === "worlds" ? (
         <WorldsTab instance={inst} />
       ) : tab === "screenshots" ? (
@@ -398,7 +398,7 @@ export function InstancePage() {
       ) : tab === "logs" ? (
         <GameConsole instanceId={inst.id} />
       ) : (
-        <InstanceSettingsForm instance={inst} disabled={!idle} />
+        <InstanceSettingsForm key={inst.id} instance={inst} disabled={!idle} />
       )}
     </Page>
   );

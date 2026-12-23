@@ -37,7 +37,7 @@ pub enum ContentKind {
 
 impl Meta {
     /// Ключ проекта без пересечений между источниками
-    fn project_key(&self) -> String {
+    pub(crate) fn project_key(&self) -> String {
         project_key(self.source, &self.project_id)
     }
 }
@@ -310,7 +310,7 @@ fn collect(files: Vec<(DiskFile, String)>, index: &Index) -> Vec<InstalledConten
     out
 }
 
-async fn identify(http: &reqwest::Client, hashes: &[String]) -> Result<HashMap<String, Meta>> {
+pub(crate) async fn identify(http: &reqwest::Client, hashes: &[String]) -> Result<HashMap<String, Meta>> {
     let versions = modrinth::versions_by_hash(http, hashes).await?;
     let ids: Vec<String> =
         versions.values().map(|v| v.project_id.clone()).collect::<HashSet<_>>().into_iter().collect();
@@ -339,6 +339,12 @@ pub(crate) fn refresh_mod_count(paths: &Paths, instance: &mut Instance) -> Resul
     let count = scan(&game_dir).iter().filter(|f| f.kind == ContentKind::Mod && !f.file.ends_with(DISABLED)).count();
     instance.mod_count = count as u32;
     instances::save(paths, instance)
+}
+
+/// То же после установки или удаления контента. Сборку читаем заново: пока шла загрузка,
+/// игрок мог сохранить настройки, и запись старой копии их бы стёрла.
+pub(crate) fn update_mod_count(paths: &Paths, id: &str) -> Result<()> {
+    refresh_mod_count(paths, &mut instances::load(paths, id)?)
 }
 
 const MANAGED_DATAPACKS_FILE: &str = ".shard-datapacks.json";
@@ -565,7 +571,7 @@ async fn install_version(
 /// Проекты, которые уже стоят в сборке (по данным content.json).
 /// Ставит мод с Modrinth в сборку, если его там ещё нет. true — мод в сборке.
 pub(crate) async fn ensure_mod(state: &AppState, id: &str, project: &str, file_hint: &str) -> Result<bool> {
-    let mut instance = instances::load(&state.paths, id)?;
+    let instance = instances::load(&state.paths, id)?;
     if instance.loader.is_none() {
         return Ok(false);
     }
@@ -589,7 +595,7 @@ pub(crate) async fn ensure_mod(state: &AppState, id: &str, project: &str, file_h
     }
     let mut out = vec![];
     install_version(state, &instance, ContentKind::Mod, version, false, &mut projects, &mut out).await?;
-    refresh_mod_count(&state.paths, &mut instance)?;
+    update_mod_count(&state.paths, &instance.id)?;
     Ok(true)
 }
 
@@ -866,7 +872,7 @@ pub async fn content_install(
     let source = source.unwrap_or_default();
     let any_version = any_version.unwrap_or(false);
     let picked = game_version.filter(|v| !v.is_empty());
-    let mut instance = instances::load(&state.paths, &id)?;
+    let instance = instances::load(&state.paths, &id)?;
     if kind == ContentKind::Mod && instance.loader.is_none() {
         return Err(Error::msg("content_needs_loader"));
     }
@@ -915,7 +921,7 @@ pub async fn content_install(
         }
     }
 
-    refresh_mod_count(&state.paths, &mut instance)?;
+    update_mod_count(&state.paths, &instance.id)?;
     Ok(result)
 }
 
@@ -980,8 +986,7 @@ pub async fn content_manual_take(
         if let Some(sha1) = &item.sha1 {
             remember(&state.paths, &id, sha1, item.meta.clone())?;
         }
-        let mut instance = instances::load(&state.paths, &id)?;
-        refresh_mod_count(&state.paths, &mut instance)?;
+        update_mod_count(&state.paths, &id)?;
     }
     Ok(found)
 }
@@ -1001,8 +1006,7 @@ pub fn content_toggle(
     if target != file {
         std::fs::rename(dir.join(file), dir.join(&target))?;
     }
-    let mut instance = instances::load(&state.paths, &id)?;
-    refresh_mod_count(&state.paths, &mut instance)?;
+    update_mod_count(&state.paths, &id)?;
     Ok(target)
 }
 
@@ -1010,8 +1014,7 @@ pub fn content_toggle(
 pub fn content_remove(state: State<'_, AppState>, id: String, kind: ContentKind, file: String) -> Result<()> {
     let file = checked_name(&file)?;
     std::fs::remove_file(state.paths.game_dir(&id)?.join(kind.folder()).join(file))?;
-    let mut instance = instances::load(&state.paths, &id)?;
-    refresh_mod_count(&state.paths, &mut instance)
+    update_mod_count(&state.paths, &id)
 }
 
 #[derive(Debug, Serialize)]
@@ -1111,24 +1114,54 @@ pub async fn content_update(
         let new_name = cf_file.file_name.clone();
         let project = curseforge::get_mod(&state.http, mod_id).await?;
         let dir = state.paths.game_dir(&id)?.join(kind.folder());
-        if file == new_name {
-            std::fs::remove_file(dir.join(&file))?;
-        }
+        let aside = (file == new_name).then(|| Aside::new(&dir, &file)).transpose()?;
         let mut result = InstallResult::default();
         install_cf_file(&state, &instance, kind, project, cf_file, false, &mut HashSet::new(), &mut result).await?;
+        if let Some(aside) = aside {
+            aside.discard();
+        }
         return finish_update(&dir, &file, &new_name);
     }
     let version = modrinth::version(&state.http, &version_id).await?;
     let new_name = version.primary_file().map(|f| f.filename.clone()).unwrap_or_default();
     let dir = state.paths.game_dir(&id)?.join(kind.folder());
     // Файл с тем же именем загрузчик счёл бы уже скачанным — убираем старый заранее
-    if file == new_name {
-        std::fs::remove_file(dir.join(&file))?;
-    }
+    let aside = (file == new_name).then(|| Aside::new(&dir, &file)).transpose()?;
     let mut projects = HashSet::new();
     let mut out = vec![];
     install_version(&state, &instance, kind, version, false, &mut projects, &mut out).await?;
+    if let Some(aside) = aside {
+        aside.discard();
+    }
     finish_update(&dir, &file, &new_name)
+}
+
+/// Старый файл, отложенный на время загрузки нового с тем же именем. Если загрузка
+/// сорвалась, он возвращается на место.
+struct Aside {
+    file: PathBuf,
+    kept: PathBuf,
+}
+
+impl Aside {
+    fn new(dir: &Path, name: &str) -> Result<Self> {
+        let aside = Self { file: dir.join(name), kept: dir.join(format!("{name}.old")) };
+        std::fs::rename(&aside.file, &aside.kept)?;
+        Ok(aside)
+    }
+
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.kept);
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        // После удачного обновления отложенного файла уже нет
+        if self.kept.exists() {
+            let _ = std::fs::rename(&self.kept, &self.file);
+        }
+    }
 }
 
 /// Убирает старый файл; отключённый мод остаётся отключённым и после обновления.
@@ -1231,7 +1264,12 @@ pub async fn content_add_files(state: State<'_, AppState>, id: String, paths: Ve
                     let dir = game_dir.join(kind.folder());
                     std::fs::create_dir_all(&dir)?;
                     // Старые моды в zip кладём как есть: загрузчик читает и .zip
-                    std::fs::copy(&path, dir.join(checked_name(&name)?))?;
+                    let target = dir.join(checked_name(&name)?);
+                    // Файл перетащили из самой папки сборки: копия поверх себя обнулила бы его
+                    let same = matches!((path.canonicalize(), target.canonicalize()), (Ok(a), Ok(b)) if a == b);
+                    if !same {
+                        std::fs::copy(&path, target)?;
+                    }
                     result.added.push((name, kind));
                 }
             }
@@ -1242,8 +1280,7 @@ pub async fn content_add_files(state: State<'_, AppState>, id: String, paths: Ve
     .map_err(|e| Error::msg(e.to_string()))??;
 
     if !result.added.is_empty() {
-        let mut instance = instances::load(&state.paths, &id)?;
-        refresh_mod_count(&state.paths, &mut instance)?;
+        update_mod_count(&state.paths, &id)?;
     }
     Ok(result)
 }

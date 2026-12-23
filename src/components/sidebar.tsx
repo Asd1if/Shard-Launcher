@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Boxes, ChevronsUpDown, House, LogIn, Package, Server, Settings, Shirt, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { InstanceIcon } from "@/features/instances/instance-icon";
+import { InstanceContextMenu } from "@/features/instances/instance-menu";
 import { useInstances } from "@/features/instances/store";
 import { useInstanceLabel } from "@/features/instances/instance-meta";
 import { currentAccount, openAccountsDialog, useAccounts } from "@/features/accounts/store";
@@ -47,25 +48,27 @@ export function Sidebar() {
         ) : (
           <ul className="flex flex-col gap-0.5 overflow-y-auto">
             {recent.map((inst) => (
-              <li key={inst.id}>
-                <NavLink
-                  to={`/instances/${inst.id}`}
-                  className={({ isActive }) =>
-                    cn(
-                      "flex items-center gap-2.5 rounded-md px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring",
-                      isActive && "bg-sidebar-accent text-sidebar-accent-foreground",
-                    )
-                  }
-                >
-                  <InstanceIcon name={inst.name} loader={inst.loader} icon={inst.icon} className="size-7" />
-                  <span className="min-w-0">
-                    <span className="block truncate text-[13px] text-foreground">{inst.name}</span>
-                    <span className="block truncate text-[11px] text-ink-muted">
-                      {label(inst)}
+              <InstanceContextMenu key={inst.id} instance={inst}>
+                <li className="rounded-md data-[state=open]:bg-sidebar-accent">
+                  <NavLink
+                    to={`/instances/${inst.id}`}
+                    className={({ isActive }) =>
+                      cn(
+                        "flex items-center gap-2.5 rounded-md px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring",
+                        isActive && "bg-sidebar-accent text-sidebar-accent-foreground",
+                      )
+                    }
+                  >
+                    <InstanceIcon name={inst.name} loader={inst.loader} icon={inst.icon} className="size-7" />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[13px] text-foreground">{inst.name}</span>
+                      <span className="block truncate text-[11px] text-ink-muted">
+                        {label(inst)}
+                      </span>
                     </span>
-                  </span>
-                </NavLink>
-              </li>
+                  </NavLink>
+                </li>
+              </InstanceContextMenu>
             ))}
           </ul>
         )}

@@ -19,6 +19,8 @@ export interface ImportResult {
   instance: Instance;
   format: PackFormat;
   manual: ManualDownload[];
+  /** Моды игрока, из-за которых тот же мод из модпака поставлен выключенным */
+  kept: string[];
 }
 
 export interface ExportEntry {
@@ -66,6 +68,26 @@ export interface PackVersion {
   manual: boolean;
 }
 
+/** Подходит ли версия модпака сборке: та же версия игры и тот же загрузчик. */
+export function fitsInstance(v: PackVersion, instance: Instance) {
+  return v.gameVersions.includes(instance.mcVersion) && (!instance.loader || v.loaders.length === 0 || v.loaders.includes(instance.loader));
+}
+
+/**
+ * Обновление для сборки: самая новая версия модпака для той же версии игры, вышедшая после
+ * установленной. Бету предлагаем, только если стоит не релиз или релизов под эту версию нет.
+ */
+export function findUpdate(versions: PackVersion[], instance: Instance): PackVersion | null {
+  const current = versions.find((v) => v.id === instance.pack?.versionId);
+  const fitting = versions.filter((v) => fitsInstance(v, instance));
+  const stable = fitting.some((v) => v.kind === "release") && (!current || current.kind === "release");
+  const latest = fitting
+    .filter((v) => !v.manual && v.id !== current?.id && (!stable || v.kind === "release"))
+    .filter((v) => !current || v.date > current.date)
+    .sort((a, b) => b.date.localeCompare(a.date))[0];
+  return latest ?? null;
+}
+
 // В превью — правдоподобный список, чтобы было видно фильтры
 function previewVersions(): PackVersion[] {
   const games = ["1.21.1", "1.21.1", "1.20.1", "1.20.1", "1.19.2"];
@@ -111,7 +133,7 @@ async function previewImport(source: ImportSource, onProgress: (p: PackProgress)
     loader: "fabric",
     loaderVersion: "0.16.10",
   });
-  return { instance: { ...instance, modCount: 24 }, format: "modrinth", manual: [] };
+  return { instance: { ...instance, modCount: 24 }, format: "modrinth", manual: [], kept: [] };
 }
 
 const previewEntries: ExportEntry[] = [
@@ -186,15 +208,18 @@ export const modpackApi = {
   versions: (source: "modrinth" | "curseforge", projectId: string) =>
     isTauri ? invoke<PackVersion[]>("modpack_versions", { source, projectId }) : Promise.resolve(previewVersions()),
 
-  /** Обновить или откатить модпак сборки до выбранной версии */
-  changeVersion: async (id: string, versionId: string, onProgress: (p: PackProgress) => void): Promise<ImportResult> => {
-    if (isTauri) return invoke<ImportResult>("modpack_change_version", { id, versionId, progress: channel(onProgress) });
+  /**
+   * Обновить или откатить модпак сборки до выбранной версии. Другую версию игры или загрузчик
+   * бэкенд ставит только с `allowGameChange`.
+   */
+  changeVersion: async (id: string, versionId: string, allowGameChange: boolean, onProgress: (p: PackProgress) => void): Promise<ImportResult> => {
+    if (isTauri) return invoke<ImportResult>("modpack_change_version", { id, versionId, allowGameChange, progress: channel(onProgress) });
     for (let done = 0; done <= 24; done += 6) {
       onProgress({ stage: "files", done, total: 24 });
       await wait(150);
     }
     const instance = (await backend.instances()).find((i) => i.id === id)!;
-    return { instance, format: "modrinth", manual: [] };
+    return { instance, format: "modrinth", manual: [], kept: [] };
   },
 
   entries: (id: string) =>

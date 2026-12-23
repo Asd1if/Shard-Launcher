@@ -53,6 +53,46 @@ pub fn split_args(input: &str) -> Vec<String> {
     out
 }
 
+/// Аргументы Java, которые, как и аргументы игры, начинаются с двух дефисов.
+const JVM_LONG: &[&str] = &[
+    "--add-exports",
+    "--add-modules",
+    "--add-opens",
+    "--add-reads",
+    "--class-path",
+    "--disable-@files",
+    "--enable-final-field-mutation",
+    "--enable-native-access",
+    "--enable-preview",
+    "--finalization",
+    "--illegal-access",
+    "--illegal-final-field-mutation",
+    "--illegal-native-access",
+    "--limit-modules",
+    "--module-path",
+    "--patch-module",
+    "--sun-misc-unsafe-memory-access",
+    "--upgrade-module-path",
+];
+
+/// Одна строка аргументов на всё, как в ванильном лаунчере: `-Xss2M` — для Java, `--demo` — для игры.
+/// Значение без дефиса относится к аргументу перед ним.
+pub fn split_mixed(input: &str) -> (Vec<String>, Vec<String>) {
+    let (mut jvm, mut game) = (vec![], vec![]);
+    let mut to_game = false;
+    for arg in split_args(input) {
+        // «-5» после аргумента игры — это число, а не флаг Java
+        let number = arg.strip_prefix('-').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        if arg.starts_with("--") {
+            to_game = !JVM_LONG.contains(&arg.split('=').next().unwrap_or_default());
+        } else if arg.starts_with('-') && !(to_game && number) {
+            to_game = false;
+        }
+        if to_game { game.push(arg) } else { jvm.push(arg) }
+    }
+    (jvm, game)
+}
+
 fn substitute(arg: &str, vars: &HashMap<&'static str, String>) -> String {
     let mut out = arg.to_owned();
     for (key, value) in vars {
@@ -152,7 +192,17 @@ pub fn build(input: &ArgsInput) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_args;
+    use super::{split_args, split_mixed};
+
+    #[test]
+    fn splits_one_line_between_java_and_game() {
+        let (jvm, game) = split_mixed(
+            r#"-Xss2M --quickPlaySingleplayer "My World" -Da=b --add-opens java.base/java.lang=ALL-UNNAMED --x -5 -cp a.jar --demo"#,
+        );
+        assert_eq!(jvm, ["-Xss2M", "-Da=b", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-cp", "a.jar"]);
+        assert_eq!(game, ["--quickPlaySingleplayer", "My World", "--x", "-5", "--demo"]);
+        assert_eq!(split_mixed("--enable-native-access=ALL-UNNAMED").0.len(), 1);
+    }
 
     #[test]
     fn splits_with_quotes() {

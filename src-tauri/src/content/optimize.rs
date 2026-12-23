@@ -48,7 +48,7 @@ pub struct OptimizeResult {
 
 #[tauri::command]
 pub async fn content_optimize(state: State<'_, AppState>, id: String) -> Result<OptimizeResult> {
-    let mut instance = instances::load(&state.paths, &id)?;
+    let instance = instances::load(&state.paths, &id)?;
     let loader = instance.loader.ok_or_else(|| Error::msg("content_needs_loader"))?;
     let groups = groups(loader);
     let slugs: Vec<String> = groups.iter().flat_map(|g| g.iter().map(|s| (*s).to_owned())).collect();
@@ -76,6 +76,6 @@ pub async fn content_optimize(state: State<'_, AppState>, id: String) -> Result<
             result.unavailable += 1;
         }
     }
-    refresh_mod_count(&state.paths, &mut instance)?;
+    update_mod_count(&state.paths, &id)?;
     Ok(result)
 }

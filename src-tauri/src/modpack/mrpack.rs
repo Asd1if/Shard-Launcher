@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
 use super::{
-    cleanup_on_error, create_instance, extract_overrides, linkable, safe_join, save_pack_files, write_zip, ExportArgs, ExportResult,
-    ImportResult, PackFile, PackFormat, PackInfo, PackProgress,
+    cleanup_on_error, create_instance, extract_overrides, hash_overrides, linkable, reuse_existing, safe_join, update::PackFiles,
+    write_zip, ExportArgs, ExportResult, ImportResult, PackFile, PackFormat, PackInfo, PackProgress, Target,
 };
 use crate::content::{self, modrinth};
 use crate::download::{download_all, Download};
@@ -57,37 +57,67 @@ fn loader_key(loader: ModLoader) -> &'static str {
     LOADER_KEYS.iter().find(|(_, l)| *l == loader).map(|(k, _)| *k).expect("every loader has a key")
 }
 
-pub(super) async fn import(
-    state: &AppState,
-    mut archive: zip::ZipArchive<std::fs::File>,
-    raw: &[u8],
-    progress: &Channel<PackProgress>,
-    target: Option<Instance>,
-) -> Result<ImportResult> {
+fn parse(raw: &[u8]) -> Result<Index> {
     let index: Index = serde_json::from_slice(raw).map_err(|e| Error::msg(format!("pack_bad_manifest: {e}")))?;
     if index.game != "minecraft" {
         return Err(Error::msg("pack_unknown_format"));
     }
+    Ok(index)
+}
+
+fn info(index: &Index) -> Result<PackInfo> {
     let mc_version =
         index.dependencies.get("minecraft").cloned().ok_or_else(|| Error::msg("pack_bad_manifest: no minecraft"))?;
     let (loader, loader_version) = LOADER_KEYS
         .iter()
         .find_map(|(key, loader)| index.dependencies.get(*key).map(|v| (Some(*loader), Some(v.clone()))))
         .unwrap_or((None, None));
-    let info = PackInfo { name: index.name.clone(), mc_version, loader, loader_version };
+    Ok(PackInfo { name: index.name.clone(), mc_version, loader, loader_version })
+}
 
+pub(super) fn read_info(raw: &[u8]) -> Result<PackInfo> {
+    info(&parse(raw)?)
+}
+
+/// Файлы только для сервера игроку не нужны.
+fn for_client(file: &IndexFile) -> bool {
+    !file.env.as_ref().is_some_and(|e| e.client == "unsupported")
+}
+
+/// Файлы, которые ставит эта версия модпака, с хешами.
+pub(super) fn file_list(mut archive: zip::ZipArchive<std::fs::File>, raw: &[u8]) -> Result<PackFiles> {
+    let mut out: PackFiles = parse(raw)?
+        .files
+        .iter()
+        .filter(|f| for_client(f))
+        .map(|f| (f.path.replace('\\', "/"), f.hashes.get("sha1").map(|h| h.to_lowercase()).unwrap_or_default()))
+        .collect();
+    hash_overrides(&mut archive, "overrides", &mut out)?;
+    hash_overrides(&mut archive, "client-overrides", &mut out)?;
+    Ok(out)
+}
+
+pub(super) async fn import(
+    state: &AppState,
+    mut archive: zip::ZipArchive<std::fs::File>,
+    raw: &[u8],
+    progress: &Channel<PackProgress>,
+    target: Option<&Target>,
+) -> Result<(ImportResult, Vec<String>)> {
+    let index = parse(raw)?;
+    let info = info(&index)?;
     let fresh = target.is_none();
     let instance = create_instance(state, &info, target).await?;
     let result = async {
-        let game_dir = state.paths.game_dir(&instance.id)?;
+        let game_dir = match target {
+            Some(t) => t.dir.clone(),
+            None => state.paths.game_dir(&instance.id)?,
+        };
         let mut downloads = vec![];
         let mut written = vec![];
-        for f in &index.files {
-            // Файлы только для сервера игроку не нужны
-            if f.env.as_ref().is_some_and(|e| e.client == "unsupported") {
-                continue;
-            }
-            let url = f.downloads.first().ok_or_else(|| Error::msg(format!("no download for {}", f.path)))?;
+        for f in index.files.iter().filter(|f| for_client(f)) {
+            // Архив чужой: по незашифрованным и нестандартным ссылкам из него не ходим
+            let url = f.downloads.iter().find(|u| u.starts_with("https://")).ok_or_else(|| Error::msg(format!("no download for {}", f.path)))?;
             let sha1 = f.hashes.get("sha1").cloned().ok_or_else(|| Error::msg(format!("no sha1 for {}", f.path)))?;
             written.push(f.path.replace('\\', "/"));
             downloads.push(Download {
@@ -96,6 +126,10 @@ pub(super) async fn import(
                 sha1: Some(sha1),
                 size: Some(f.file_size),
             });
+        }
+        if let Some(t) = target {
+            let known = downloads.iter().filter_map(|d| Some((d.path.clone(), d.sha1.clone()?))).collect();
+            reuse_existing(state, t, known).await?;
         }
         download_all(&state.http, downloads, |done, total| {
             let _ = progress.send(PackProgress::Files { done, total });
@@ -113,20 +147,11 @@ pub(super) async fn import(
         .await
         .map_err(|e| Error::msg(e.to_string()))??;
         written.extend(overrides);
-        save_pack_files(&state.paths, &instance.id, &written)
+        Ok(written)
     }
     .await;
-    cleanup_on_error(&state.paths, &instance, result, fresh).await?;
-
-    let instance = finish_import(state, instance).await;
-    Ok(ImportResult { instance, format: PackFormat::Modrinth, manual: vec![] })
-}
-
-/// Опознаёт поставленный контент (названия и иконки во вкладке «Контент») и пересчитывает моды.
-pub(super) async fn finish_import(state: &AppState, mut instance: Instance) -> Instance {
-    let _ = content::list(state, &instance.id).await;
-    let _ = content::refresh_mod_count(&state.paths, &mut instance);
-    instance
+    let written = cleanup_on_error(&state.paths, &instance, result, fresh).await?;
+    Ok((ImportResult { instance, format: PackFormat::Modrinth, manual: vec![], kept: vec![] }, written))
 }
 
 /// `https://modrinth.com/modpack/<slug>[/…]` → slug

@@ -35,7 +35,7 @@ pub fn definitions() -> Vec<Value> {
         json!({ "name": "search_modpacks", "description": "Search modpacks on Modrinth or CurseForge. Returns project IDs for list_modpack_versions and install_modpack.", "inputSchema": object(json!({ "query": { "type": "string" }, "source": source, "mc_version": { "type": "string" }, "loader": loader, "sort": { "type": "string", "enum": ["relevance", "downloads", "updated", "newest"] }, "limit": limit }), &[]) }),
         json!({ "name": "list_modpack_versions", "description": "Versions of a modpack, newest first: version ID, name, Minecraft versions, loaders, date.", "inputSchema": object(json!({ "project_id": { "type": "string" }, "source": source, "mc_version": { "type": "string", "description": "Only versions for this Minecraft version" }, "limit": limit }), &["project_id"]) }),
         json!({ "name": "install_modpack", "description": "Download a modpack as a new instance (runs in the background, returns a task ID for get_task). Without version_id installs the latest version.", "inputSchema": object(json!({ "project_id": { "type": "string" }, "source": source, "version_id": { "type": "string" } }), &["project_id"]) }),
-        json!({ "name": "change_modpack_version", "description": "Update or roll back an instance installed from a modpack to another version of that modpack (background task). Worlds and settings are kept.", "inputSchema": object(json!({ "instance": instance, "version_id": { "type": "string" } }), &["instance", "version_id"]) }),
+        json!({ "name": "change_modpack_version", "description": "Update or roll back an instance installed from a modpack to another version of that modpack (background task). Worlds, settings and mods added by the player are kept. Versions for another Minecraft version or loader are refused unless allow_game_change is true; ask the user first, their own mods may stop working.", "inputSchema": object(json!({ "instance": instance, "version_id": { "type": "string" }, "allow_game_change": { "type": "boolean" } }), &["instance", "version_id"]) }),
         json!({ "name": "get_task", "description": "Status of background tasks started by install_modpack or change_modpack_version. Without task_id lists all.", "inputSchema": object(json!({ "task_id": { "type": "string" } }), &[]) }),
         json!({ "name": "list_content", "description": "Installed mods, resource packs, shaders or data packs of an instance: file, title, version, enabled.", "inputSchema": object(json!({ "instance": instance, "kind": kind }), &["instance"]) }),
         json!({ "name": "check_content_updates", "description": "Installed content that has a newer version.", "inputSchema": object(json!({ "instance": instance }), &["instance"]) }),
@@ -384,10 +384,11 @@ fn change_modpack_version(app: &AppHandle, args: &Value) -> ToolResult {
         return Err(format!("{} was not installed from a modpack.", instance.name));
     }
     let version_id = required(args, "version_id")?;
+    let allow = args.get("allow_game_change").and_then(Value::as_bool);
     let app2 = app.clone();
     let id = instance.id.clone();
     Ok(spawn_task(app, format!("change {} to version {version_id}", instance.name), async move {
-        let result = crate::modpack::modpack_change_version(app2.state(), id, version_id, silent()).await.map_err(err)?;
+        let result = crate::modpack::modpack_change_version(app2.state(), id, version_id, allow, silent()).await.map_err(err)?;
         Ok(imported(&result))
     }))
 }
