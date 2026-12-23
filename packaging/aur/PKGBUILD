@@ -2,7 +2,7 @@
 # Бинарный пакет для AUR: берёт .deb из релиза GitHub.
 # Обновление версии: поменяйте pkgver, затем `updpkgsums && makepkg --printsrcinfo > .SRCINFO`.
 pkgname=shard-launcher-bin
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc="Free, open-source launcher for Minecraft: Java Edition (Tauri, Rust, React)"
 arch=('x86_64')
